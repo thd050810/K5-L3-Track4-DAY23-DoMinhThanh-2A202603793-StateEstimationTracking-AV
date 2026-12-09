@@ -37,8 +37,15 @@ def kf_predict(x, P, dt, sigma_a):
         ``(x_pred, P_pred)`` (mảng mới, không sửa đầu vào).
     """
     # >>> TODO 1
-    # Viết lời giải của bạn ở đây.
-    raise NotImplementedError("TODO 1")
+    x = np.asarray(x, dtype=float)
+    P = np.asarray(P, dtype=float)
+    n = x.size // 2                                   # x = [p (n), v (n)]
+    I, Z = np.eye(n), np.zeros((n, n))
+    F = np.block([[I, dt * I], [Z, I]])
+    G = np.vstack([0.5 * dt ** 2 * I, dt * I])        # (2n x n)
+    var_a = np.broadcast_to(np.asarray(sigma_a, dtype=float) ** 2, (n,))  # scalar hoặc (n,)
+    Q = G @ np.diag(var_a) @ G.T
+    return F @ x, F @ P @ F.T + Q                     # mảng mới, không sửa input
     # <<< TODO 1
 
 
@@ -54,8 +61,16 @@ def kf_update(x, P, z, R, H=H_POS):
         ``(x_new, P_new, nis)``.
     """
     # >>> TODO 2
-    # Viết lời giải của bạn ở đây.
-    raise NotImplementedError("TODO 2")
+    x = np.asarray(x, dtype=float)
+    P = np.asarray(P, dtype=float)
+    z = np.asarray(z, dtype=float)
+    y = z - H @ x                                     # innovation
+    S = H @ P @ H.T + R                               # hiệp phương sai innovation
+    K = np.linalg.solve(S, H @ P).T                   # = P H^T S^-1 (S, P đối xứng), tránh inv
+    I_KH = np.eye(x.size) - K @ H
+    P_new = I_KH @ P @ I_KH.T + K @ R @ K.T           # Joseph: giữ P đối xứng, xác định dương
+    nis = float(y @ np.linalg.solve(S, y))
+    return x + K @ y, P_new, nis
     # <<< TODO 2
 
 
@@ -75,8 +90,14 @@ def mahalanobis_cost(xs, Ps, zs, Rs, gate=9.21, H=H_POS):
         (T, D) cost.
     """
     # >>> TODO 3
-    # Viết lời giải của bạn ở đây.
-    raise NotImplementedError("TODO 3")
+    xs, Ps = np.asarray(xs, dtype=float), np.asarray(Ps, dtype=float)
+    zs, Rs = np.asarray(zs, dtype=float), np.asarray(Rs, dtype=float)
+    Hx = xs @ H.T                                     # (T, 2) vị trí dự đoán
+    HPH = H @ Ps @ H.T                                # (T, 2, 2)
+    y = zs[None, :, :] - Hx[:, None, :]               # (T, D, 2) innovation mọi cặp
+    S = HPH[:, None] + Rs[None, :]                    # (T, D, 2, 2)
+    d2 = np.einsum("tdi,tdi->td", y, np.linalg.solve(S, y[..., None])[..., 0])
+    return np.where(d2 > gate, INF_COST, d2)          # ngoài gate χ² → INF_COST
     # <<< TODO 3
 
 
@@ -97,8 +118,30 @@ def associate(cost, method="hungarian", max_cost=INF_COST / 2):
     """
     from day23_common.assign import linear_sum_assignment
     # >>> TODO 4
-    # Viết lời giải của bạn ở đây.
-    raise NotImplementedError("TODO 4")
+
+    cost = np.asarray(cost, dtype=float)
+    T, D = cost.shape
+    matches = []
+    if T and D:
+        if method == "hungarian":
+            c = np.where(cost > max_cost, INF_COST, cost)    # gate TRƯỚC khi giải → tối đa số cặp hợp lệ
+            rows, cols = linear_sum_assignment(c)
+            matches = [(int(r), int(k)) for r, k in zip(rows, cols) if cost[r, k] <= max_cost]
+        elif method == "greedy":
+            free_r, free_c = set(range(T)), set(range(D))
+            for flat in np.argsort(cost, axis=None, kind="stable"):  # cặp rẻ nhất trước
+                r, k = divmod(int(flat), D)
+                if cost[r, k] > max_cost:
+                    break
+                if r in free_r and k in free_c:
+                    matches.append((r, k))
+                    free_r.discard(r)
+                    free_c.discard(k)
+        else:
+            raise ValueError(f"unknown method {method!r}")
+    matches.sort()
+    mr, mc = {r for r, _ in matches}, {k for _, k in matches}
+    return matches, [r for r in range(T) if r not in mr], [k for k in range(D) if k not in mc]
     # <<< TODO 4
 
 
@@ -113,8 +156,17 @@ def lifecycle_step(track, matched, n_init=3, max_age=10):
       "confirmed" bị xoá khi ``time_since_update > max_age``.
     """
     # >>> TODO 5
-    # Viết lời giải của bạn ở đây.
-    raise NotImplementedError("TODO 5")
+
+    if matched:
+        track["hits"] += 1
+        track["time_since_update"] = 0
+        if track["state"] == "tentative" and track["hits"] >= n_init:
+            track["state"] = "confirmed"
+    else:
+        track["time_since_update"] += 1
+        if track["state"] == "tentative" or track["time_since_update"] > max_age:
+            track["state"] = "deleted"
+    return track
     # <<< TODO 5
 
 
@@ -135,8 +187,23 @@ def two_stage_associate(cost_fn, track_idx, det_scores, high=0.5, low=0.1, metho
         ``(matches, unmatched_tracks, unmatched_high_dets)`` theo chỉ số gốc.
     """
     # >>> TODO 6
-    # Viết lời giải của bạn ở đây.
-    raise NotImplementedError("TODO 6")
+
+    scores = np.asarray(det_scores, dtype=float)
+    tracks = list(track_idx)
+    high_d = [int(j) for j in np.nonzero(scores >= high)[0]]
+    low_d = [int(j) for j in np.nonzero((scores >= low) & (scores < high))[0]]
+
+    # Tầng 1: mọi track với detection điểm cao
+    m1, ur1, uc1 = associate(cost_fn(tracks, high_d), method, gate_1) if tracks and high_d \
+        else ([], list(range(len(tracks))), list(range(len(high_d))))
+    matches = [(tracks[i], high_d[j]) for i, j in m1]
+    left = [tracks[i] for i in ur1]
+
+    # Tầng 2: track còn lại với detection điểm thấp, gate chặt hơn
+    m2, ur2, _ = associate(cost_fn(left, low_d), method, gate_2) if left and low_d \
+        else ([], list(range(len(left))), [])
+    matches += [(left[i], low_d[j]) for i, j in m2]
+    return matches, [left[i] for i in ur2], [high_d[j] for j in uc1]
     # <<< TODO 6
 
 
@@ -161,8 +228,20 @@ def nis_check(nis, dof=2):
         còn lại ``"consistent"``. Mảng rỗng: ``mean`` = nan, ``verdict`` = ``"no data"``.
     """
     # >>> TODO 7
-    # Viết lời giải của bạn ở đây.
-    raise NotImplementedError("TODO 7")
+
+    v = np.asarray(nis, dtype=float).ravel()
+    if v.size == 0:
+        return {"mean": float("nan"), "frac_in_95": float("nan"), "verdict": "no data"}
+    lo, hi = CHI2_95[dof]
+    mean = float(v.mean())
+    frac = float(np.mean((v >= lo) & (v <= hi)))
+    if mean > 1.2 * dof:
+        verdict = "overconfident"
+    elif mean < 0.8 * dof:
+        verdict = "underconfident"
+    else:
+        verdict = "consistent"
+    return {"mean": mean, "frac_in_95": frac, "verdict": verdict}
     # <<< TODO 7
 
 
@@ -183,6 +262,11 @@ def oru_reupdate(x_last, P_last, z_last, z_new, gap, dt, sigma_a, R, H=H_POS):
         ``(x, P)`` sau bước cuối.
     """
     # >>> BONUS
-    # Viết lời giải của bạn ở đây.
-    raise NotImplementedError("BONUS (không bắt buộc)")
+
+    x, P = np.asarray(x_last, dtype=float), np.asarray(P_last, dtype=float)
+    z0, z1 = np.asarray(z_last, dtype=float), np.asarray(z_new, dtype=float)
+    for i in range(1, gap + 1):
+        x, P = kf_predict(x, P, dt, sigma_a)
+        x, P, _ = kf_update(x, P, z0 + (z1 - z0) * i / gap, R, H)   # phép đo ảo nội suy tuyến tính
+    return x, P
     # <<< BONUS
